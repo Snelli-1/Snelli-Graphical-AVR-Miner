@@ -1,5 +1,8 @@
 # Snelli-1 Graphical AVR Miner
 
+<img width="1280" height="721" alt="image" src="https://github.com/user-attachments/assets/9a56ee4a-4c27-441e-8dd8-ac7c0d39e233" />
+
+
 Windows GUI wrapper for the **Official Duino-Coin AVR Miner 4.3**. The GUI
 enumerates candidate USB-serial ports and tests for an AVR firmware response,
 writes the official miner's `Settings.cfg`, starts the miner, and displays its
