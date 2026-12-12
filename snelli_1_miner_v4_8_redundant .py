@@ -6,6 +6,8 @@ Arduino AVR firmware on every device that is allowed to mine.
 """
 from __future__ import annotations
 
+import base64
+import codecs
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -13,15 +15,19 @@ import os
 from pathlib import Path
 import queue
 import re
+import shutil
+import signal
 import socket
 import sys
+import subprocess
 import tempfile
 import threading
 import time
 import tkinter as tk
 from collections import deque
-from tkinter import messagebox, ttk
+from tkinter import messagebox, simpledialog, ttk
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -42,7 +48,7 @@ APP_VERSION = "4.8"
 ALGORITHM = "DUCO-S1"
 BAUDRATE = 115200
 POOL_PICKER_URL = "https://server.duinocoin.com/getPool"
-USER_AGENT = f"Official AVR Miner/{APP_VERSION}"
+USER_AGENT = f"Snelli-1 Graphical AVR Miner/{APP_VERSION}"
 HASH_TEST_PREV = "ba29a15896fd2d792d5c4b60668bf2b9feebc51d"
 HASH_TEST_EXPECTED = "d0beba883d7e8cd119ea2b0e09b78f60f29e0968"
 HASH_TEST_DIFFICULTY = 10
@@ -57,6 +63,12 @@ SUPPORTED_BOARDS = (
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Snelli-1 Miner"
 CONFIG_PATH = DATA_DIR / "settings.json"
 LOG_PATH = DATA_DIR / "miner.log"
+OFFICIAL_AVR_VERSION = "4.3"
+OFFICIAL_AVR_EXECUTABLE = "AVR_Miner.exe"
+APP_DIR = Path(
+    sys.executable if getattr(sys, "frozen", False) else __file__
+).resolve().parent
+OFFICIAL_AVR_DATA_DIR = f"Duino-Coin AVR Miner {OFFICIAL_AVR_VERSION}"
 
 PALETTE = {
     "bg_main": "#02070d",
@@ -105,7 +117,7 @@ def configure_logging() -> None:
 def load_config() -> dict[str, Any]:
     cfg = dict(DEFAULT_CONFIG)
     try:
-        with CONFIG_PATH.open("r", encoding="utf-8") as stream:
+        with CONFIG_PATH.open("r", encoding="utf-8-sig") as stream:
             loaded = json.load(stream)
         if isinstance(loaded, dict):
             cfg.update(loaded)
@@ -151,6 +163,316 @@ def save_config(cfg: dict[str, Any]) -> None:
         except OSError:
             logging.exception("Could not clean temporary settings file")
         raise
+
+
+def build_official_settings_bytes(
+    cfg: dict[str, Any], ports: list[str]
+) -> bytes:
+    if not ports:
+        raise ValueError("At least one AVR-protocol-compatible COM port is required.")
+    normalized_ports = [str(port).strip().upper() for port in ports]
+    if any(not re.fullmatch(r"COM\d+", port) for port in normalized_ports):
+        raise ValueError("Official AVR Miner requires verified Windows COM ports.")
+    if len(set(normalized_ports)) != len(normalized_ports):
+        raise ValueError("Duplicate AVR COM ports cannot be configured.")
+
+    def cfg_value(name: str, raw: Any, default: str = "") -> str:
+        value = str(raw if raw is not None else default).strip()
+        if not value or any(char in value for char in "\r\n"):
+            raise ValueError(f"{name} must be a non-empty single-line value.")
+        return value
+
+    username = cfg_value("Username", cfg.get("username"))
+    if "," in username:
+        raise ValueError("Username cannot contain a comma in AVR Miner settings.")
+    rig_name = cfg_value("Rig name", cfg.get("rig_name", "None"), "None")
+    if "," in rig_name:
+        raise ValueError("Rig name cannot contain a comma in AVR Miner settings.")
+    raw_key = str(cfg.get("mining_key", "None")).strip() or "None"
+    if any(char in raw_key for char in "\r\n"):
+        raise ValueError("Mining key must be a single-line value.")
+    encoded_key = (
+        "None"
+        if raw_key == "None"
+        else base64.b64encode(raw_key.encode("utf-8")).decode("ascii")
+    )
+    identifiers = ",".join(rig_name for _ in normalized_ports)
+    lines = (
+        "[AVR Miner]",
+        f"username = {username}",
+        f"avrport = {','.join(normalized_ports)}",
+        "donate = 0",
+        "language = english",
+        f"identifier = {identifiers}",
+        "debug = n",
+        "soc_timeout = 10",
+        "avr_timeout = 10",
+        "discord_presence = n",
+        "periodic_report = 300",
+        f"mining_key = {encoded_key}",
+    )
+    return ("\r\n".join(lines) + "\r\n").encode("utf-8")
+
+
+def write_official_settings(
+    cfg: dict[str, Any], ports: list[str]
+) -> tuple[Path, Path | None]:
+    settings_dir = APP_DIR / OFFICIAL_AVR_DATA_DIR
+    settings_dir.mkdir(parents=True, exist_ok=True)
+    settings_path = settings_dir / "Settings.cfg"
+    content = build_official_settings_bytes(cfg, ports)
+
+    if settings_path.is_file() and settings_path.read_bytes() == content:
+        return settings_path, None
+
+    backup_path: Path | None = None
+    if settings_path.is_file():
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        backup_path = settings_path.with_name(
+            f"Settings.cfg.backup_{stamp}"
+        )
+        shutil.copy2(settings_path, backup_path)
+
+    fd, temp_name = tempfile.mkstemp(
+        prefix=".Settings.cfg.", suffix=".tmp", dir=str(settings_dir)
+    )
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, settings_path)
+    except Exception:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            logging.exception("Could not remove temporary AVR Miner settings")
+        raise
+    return settings_path, backup_path
+
+
+class OfficialMinerProcess:
+    """Owns the Official AVR Miner child process and its captured console output."""
+
+    def __init__(self, event_callback: Any):
+        self.event_callback = event_callback
+        self._lock = threading.RLock()
+        self._process: subprocess.Popen[bytes] | None = None
+        self._reader_thread: threading.Thread | None = None
+        self._wait_thread: threading.Thread | None = None
+        self._stop_thread: threading.Thread | None = None
+        self._threads: set[threading.Thread] = set()
+        self._started_at: float | None = None
+        self._secrets: list[str] = []
+        self._active_prompt: str | None = None
+
+    @property
+    def running(self) -> bool:
+        with self._lock:
+            process = self._process
+        return process is not None and process.poll() is None
+
+    @property
+    def started_at(self) -> float | None:
+        with self._lock:
+            process = self._process
+            started_at = self._started_at
+        return started_at if process is not None and process.poll() is None else None
+
+    def start(
+        self,
+        executable: Path,
+        working_directory: Path,
+        secrets: list[str],
+        arguments: tuple[str, ...] = (),
+    ) -> int:
+        if self.running:
+            raise RuntimeError("Official AVR Miner is already running.")
+        if not executable.is_file():
+            raise FileNotFoundError(
+                f"Place Official AVR Miner 4.3 beside this GUI as "
+                f"{OFFICIAL_AVR_EXECUTABLE}: {executable}"
+            )
+
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
+        process = subprocess.Popen(
+            [str(executable), *arguments],
+            cwd=str(working_directory),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+            creationflags=flags,
+        )
+        with self._lock:
+            self._process = process
+            self._started_at = time.monotonic()
+            self._secrets = [value for value in secrets if value and value != "None"]
+            self._active_prompt = None
+            self._reader_thread = threading.Thread(
+                target=self._read_output,
+                args=(process,),
+                name="OfficialAVR-Output",
+                daemon=True,
+            )
+            self._wait_thread = threading.Thread(
+                target=self._wait_for_exit,
+                args=(process,),
+                name="OfficialAVR-Wait",
+                daemon=True,
+            )
+            reader = self._reader_thread
+            waiter = self._wait_thread
+            self._threads.update((reader, waiter))
+        reader.start()
+        waiter.start()
+        return process.pid
+
+    def register_secret(self, value: str) -> None:
+        if not value or value == "None":
+            return
+        encoded = base64.b64encode(value.encode("utf-8")).decode("ascii")
+        with self._lock:
+            for secret in (value, encoded):
+                if secret not in self._secrets:
+                    self._secrets.append(secret)
+
+    def send_input(self, value: str) -> None:
+        if any(char in value for char in "\r\n"):
+            raise ValueError("AVR Miner input must be a single line.")
+        with self._lock:
+            process = self._process
+            stream = process.stdin if process is not None else None
+            self._active_prompt = None
+        if process is None or process.poll() is not None or stream is None:
+            raise RuntimeError("Official AVR Miner is not waiting for input.")
+        stream.write((value + "\n").encode("utf-8"))
+        stream.flush()
+
+    def _read_output(self, process: subprocess.Popen[bytes]) -> None:
+        if process.stdout is None:
+            return
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        pending = ""
+        try:
+            while True:
+                chunk = os.read(process.stdout.fileno(), 4096)
+                if not chunk:
+                    break
+                pending += decoder.decode(chunk)
+                while "\n" in pending:
+                    line, pending = pending.split("\n", 1)
+                    self._publish_output(line.rstrip("\r"))
+                self._check_prompt(pending)
+            pending += decoder.decode(b"", final=True)
+            if pending:
+                self._publish_output(pending)
+        except OSError as exc:
+            self.event_callback("avr_output", f"Could not read miner output: {exc}")
+        finally:
+            process.stdout.close()
+
+    def _check_prompt(self, text: str) -> None:
+        plain = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text).lower()
+        prompt = None
+        if "enter your mining key" in plain:
+            prompt = "mining_key"
+        elif "do you want to retry?" in plain:
+            prompt = "retry"
+        elif "do you want to update" in plain:
+            prompt = "update"
+        if prompt is None:
+            return
+        with self._lock:
+            if self._active_prompt is not None:
+                return
+            self._active_prompt = prompt
+        self.event_callback("avr_prompt", (prompt, text.strip()))
+
+    def _publish_output(self, text: str) -> None:
+        clean = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text).strip()
+        if not clean:
+            return
+        with self._lock:
+            secrets = sorted(self._secrets, key=len, reverse=True)
+        for secret in secrets:
+            clean = clean.replace(secret, "[REDACTED]")
+        self.event_callback("avr_output", clean)
+
+    def _wait_for_exit(self, process: subprocess.Popen[bytes]) -> None:
+        return_code = process.wait()
+        with self._lock:
+            if self._process is process:
+                self._active_prompt = None
+        self.event_callback("avr_exit", return_code)
+
+    def stop(self) -> None:
+        with self._lock:
+            process = self._process
+            if (
+                process is None
+                or process.poll() is not None
+                or (self._stop_thread and self._stop_thread.is_alive())
+            ):
+                return
+            self._stop_thread = threading.Thread(
+                target=self._stop_process,
+                args=(process,),
+                name="OfficialAVR-Stop",
+                daemon=True,
+            )
+            stopper = self._stop_thread
+            self._threads.add(stopper)
+        stopper.start()
+
+    def _stop_process(self, process: subprocess.Popen[bytes]) -> None:
+        if process.poll() is not None:
+            return
+        try:
+            if os.name == "nt":
+                process.send_signal(getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM))
+            else:
+                process.terminate()
+        except (OSError, ValueError):
+            if process.poll() is None:
+                try:
+                    process.terminate()
+                except OSError as exc:
+                    if process.poll() is None:
+                        self.event_callback(
+                            "avr_output", f"Could not terminate AVR Miner: {exc}"
+                        )
+                        return
+        try:
+            process.wait(timeout=6)
+        except subprocess.TimeoutExpired:
+            if process.poll() is not None:
+                return
+            try:
+                process.terminate()
+            except OSError as exc:
+                if process.poll() is None:
+                    self.event_callback(
+                        "avr_output", f"Could not terminate AVR Miner: {exc}"
+                    )
+                    return
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    process.kill()
+                    process.wait()
+                except OSError as exc:
+                    self.event_callback(
+                        "avr_output", f"Could not force-stop AVR Miner: {exc}"
+                    )
+
+    def live_threads(self) -> list[threading.Thread]:
+        with self._lock:
+            self._threads = {thread for thread in self._threads if thread.is_alive()}
+            return list(self._threads)
 
 
 def _port_text(info: Any) -> str:
@@ -615,7 +937,7 @@ class MinerEngine:
             for device in self.device_list():
                 with device.lock:
                     device.status = "CONNECTING"
-        self._emit("Starting hash-validated physical AVR miners…")
+        self._emit("Starting miners on AVR-test-passing COM ports…")
         thread = threading.Thread(
             target=self._bootstrap, name="PoolBootstrap", daemon=False
         )
@@ -1023,7 +1345,7 @@ class MinerEngine:
 
 
 class WorkerCard(tk.Frame):
-    """A telemetry card backed by one hash-validated physical board."""
+    """A telemetry card for a COM device that passed the AVR firmware test."""
 
     def __init__(self, parent: tk.Misc, device: MinerDevice, board_callback: Any):
         super().__init__(
@@ -1155,8 +1477,24 @@ class WorkerCard(tk.Frame):
         value = self.board_var.get()
         self.board_callback(self.device, value)
 
-    def refresh(self) -> None:
+    def refresh(
+        self, delegated: bool = False, metrics_available: bool = True
+    ) -> None:
         state = self.device.snapshot()
+        if delegated:
+            self.status_label.configure(text="AVR PROCESS", fg=PALETTE["amber"])
+            self.hashrate_label.configure(text="See Official AVR Miner output")
+            self.accepted_label.configure(text="Accepted  —")
+            self.rejected_label.configure(text="Rejected  —")
+            self.ping_label.configure(text="Pool ping  —")
+            self.diff_label.configure(text="Pool diff  —")
+            self.phase_label.configure(
+                text="Process started; share status is in output",
+                fg=PALETTE["amber"],
+            )
+            if self.board_var.get() != state["board_type"]:
+                self.board_var.set(state["board_type"])
+            return
         status = state["status"]
         self.status_label.configure(text=status)
         if status == "RUNNING":
@@ -1170,16 +1508,22 @@ class WorkerCard(tk.Frame):
         self.status_label.configure(fg=color)
 
         rate = float(state["hashrate"])
-        if rate >= 1_000_000:
+        if not metrics_available:
+            rate_text = "—"
+        elif rate >= 1_000_000:
             rate_text = f"{rate / 1_000_000:.2f} MH/s"
         elif rate >= 1_000:
             rate_text = f"{rate / 1_000:.2f} kH/s"
         else:
             rate_text = f"{rate:.1f} H/s"
         self.hashrate_label.configure(text=rate_text)
-        self.accepted_label.configure(text=f"Accepted  {state['accepted']}")
-        self.rejected_label.configure(text=f"Rejected  {state['rejected']}")
-        ping = state["ping_ms"]
+        self.accepted_label.configure(
+            text=f"Accepted  {state['accepted']}" if metrics_available else "Accepted  —"
+        )
+        self.rejected_label.configure(
+            text=f"Rejected  {state['rejected']}" if metrics_available else "Rejected  —"
+        )
+        ping = state["ping_ms"] if metrics_available else None
         self.ping_label.configure(
             text="Ping  —" if ping is None else f"Ping  {ping:.0f} ms"
         )
@@ -1200,7 +1544,7 @@ class WorkerCard(tk.Frame):
         else:
             phase_color = PALETTE["text_secondary"]
         self.phase_label.configure(fg=phase_color)
-        diff = state["diff"]
+        diff = state["diff"] if metrics_available else None
         self.diff_label.configure(
             text="Pool diff  —" if diff is None else f"Pool diff  {diff}"
         )
@@ -1328,12 +1672,21 @@ class TelemetryWindow(tk.Toplevel):
         total_rate = sum(item["hashrate"] for item in snapshots)
         accepted = sum(item["accepted"] for item in snapshots)
         rejected = sum(item["rejected"] for item in snapshots)
-        self.summary_label.configure(
-            text=(
+        if self.app.engine.running:
+            summary = (
                 f"Devices: {len(snapshots)}    Hashrate: {format_rate(total_rate)}"
                 f"    Accepted: {accepted}    Rejected: {rejected}"
             )
-        )
+        elif self.app.official_miner.running:
+            summary = (
+                f"Configured devices: {len(snapshots)}    Live mining metrics: "
+                "see Official AVR Miner output"
+            )
+        else:
+            summary = (
+                f"Configured devices: {len(snapshots)}    Live mining metrics: —"
+            )
+        self.summary_label.configure(text=summary)
         balance = account.get("balance")
         profit = account.get("daily_profit")
         price = account.get("price")
@@ -1515,6 +1868,7 @@ class MinerGUI(tk.Tk):
         self._telemetry_window: TelemetryWindow | None = None
         self._settings_visible = True
         self.engine = MinerEngine(self._engine_event)
+        self.official_miner = OfficialMinerProcess(self._engine_event)
 
         for device in initial_devices:
             override = self.cfg.get("board_overrides", {}).get(device.port)
@@ -1531,7 +1885,8 @@ class MinerGUI(tk.Tk):
             )
         if initial_devices:
             self._append_log(
-                f"Startup validation retained {len(initial_devices)} hash-validated physical AVR miner(s).",
+                f"Startup validation found {len(initial_devices)} COM device(s) "
+                "that passed the AVR firmware hash test.",
                 "good",
             )
         else:
@@ -1554,6 +1909,8 @@ class MinerGUI(tk.Tk):
                 "bad": logging.error,
             }.get(level, logging.info)
             log_method("%s", message)
+        elif kind == "avr_output":
+            logging.info("Official AVR Miner: %s", payload)
         try:
             self._events.put_nowait((kind, payload))
         except queue.Full:
@@ -1645,7 +2002,7 @@ class MinerGUI(tk.Tk):
         ).pack(anchor="w")
         tk.Label(
             brand_text,
-            text="PHYSICAL DUINO-COIN AVR CONTROL // REDEMPTION EDITION",
+            text="OFFICIAL AVR MINER 4.3 WRAPPER // V4.8",
             font=("Consolas", 7, "bold"),
             fg=PALETTE["magenta"],
             bg=PALETTE["bg_panel"],
@@ -1654,11 +2011,11 @@ class MinerGUI(tk.Tk):
         controls = tk.Frame(toolbar, bg=PALETTE["bg_panel"])
         controls.pack(side="right")
         self.btn_start = self._button(
-            controls, "▶ START ALL", self._on_start, "green_btn"
+            controls, "▶ START AVR MINER", self._on_start, "green_btn"
         )
         self.btn_start.pack(side="left", padx=3)
         self.btn_stop = self._button(
-            controls, "■ STOP ALL", self._on_stop, "red_btn"
+            controls, "■ STOP AVR MINER", self._on_stop, "red_btn"
         )
         self.btn_stop.pack(side="left", padx=3)
         self.btn_autoconfig = self._button(
@@ -1690,10 +2047,10 @@ class MinerGUI(tk.Tk):
 
         stats = tk.Frame(self, bg=PALETTE["bg_main"], padx=8)
         stats.pack(fill="x", pady=(4, 7))
-        self.stat_devices = self._stat_card(stats, 0, "VERIFIED AVR", "0")
-        self.stat_rate = self._stat_card(stats, 1, "TOTAL HASHRATE", "0 H/s")
-        self.stat_shares = self._stat_card(stats, 2, "ACCEPTED / REJECTED", "0 / 0")
-        self.stat_uptime = self._stat_card(stats, 3, "MINING UPTIME", "00:00:00")
+        self.stat_devices = self._stat_card(stats, 0, "VERIFIED AVR PORTS", "0")
+        self.stat_rate = self._stat_card(stats, 1, "HASHRATE (AVR OUTPUT)", "—")
+        self.stat_shares = self._stat_card(stats, 2, "SHARES (AVR OUTPUT)", "—")
+        self.stat_uptime = self._stat_card(stats, 3, "AVR PROCESS UPTIME", "00:00:00")
 
         account_stats = tk.Frame(self, bg=PALETTE["bg_main"], padx=8)
         account_stats.pack(fill="x", pady=(0, 5))
@@ -1769,7 +2126,7 @@ class MinerGUI(tk.Tk):
         ).pack(side="left", padx=(0, 10))
         self.live_activity_label = tk.Label(
             activity_bar,
-            text="Waiting for physical AVR activity…",
+            text="Waiting for AVR firmware response…",
             font=("Segoe UI", 9, "bold"),
             fg=PALETTE["text_primary"],
             bg=PALETTE["bg_panel"],
@@ -1954,7 +2311,7 @@ class MinerGUI(tk.Tk):
     def _build_settings(self) -> None:
         settings = [
             ("Username", "username", 18, False),
-            ("Mining key", "mining_key", 18, True),
+            ("Mining key (raw)", "mining_key", 18, True),
             ("Rig name", "rig_name", 16, False),
             ("Pool host", "pool_host", 16, False),
             ("TCP port", "pool_port", 7, False),
@@ -2059,6 +2416,12 @@ class MinerGUI(tk.Tk):
         return cfg
 
     def _save_settings(self) -> None:
+        if self.official_miner.running:
+            self._append_log(
+                "Stop Official AVR Miner before changing settings; changes apply on the next launch.",
+                "warn",
+            )
+            return
         try:
             cfg = self._read_settings(validate=False)
             for device in self.engine.device_list():
@@ -2082,6 +2445,12 @@ class MinerGUI(tk.Tk):
             self.settings_frame.pack_forget()
 
     def _on_start(self) -> None:
+        if self.official_miner.running:
+            self._append_log("Official AVR Miner is already running.", "warn")
+            return
+        if self._discovery_busy:
+            self._append_log("Wait for device discovery to finish before starting.", "warn")
+            return
         if not self.engine.device_list():
             self._append_log(
                 "No hash-validated AVR miners. Connect boards and use VALIDATE ALL COM PORTS.",
@@ -2093,16 +2462,126 @@ class MinerGUI(tk.Tk):
         except ValueError as exc:
             messagebox.showwarning("Cannot start", str(exc), parent=self)
             return
-        self.cfg.update(cfg)
-        self.engine.start_all(cfg)
-        self.footer_state.configure(text="STARTING", fg=PALETTE["amber"])
+        executable = APP_DIR / OFFICIAL_AVR_EXECUTABLE
+        if not executable.is_file():
+            message = (
+                f"Official AVR Miner 4.3 was not found. Place "
+                f"{OFFICIAL_AVR_EXECUTABLE} beside this GUI:\n{executable}"
+            )
+            self._append_log(message, "bad")
+            messagebox.showerror("Official AVR Miner not found", message, parent=self)
+            return
+        try:
+            for device in self.engine.device_list():
+                cfg["board_overrides"][device.port] = device.board_type
+            save_config(cfg)
+            self.cfg.update(cfg)
+            ports = [device.port for device in self.engine.device_list()]
+            settings_path, backup_path = write_official_settings(cfg, ports)
+            raw_key = str(cfg.get("mining_key", "None")).strip()
+            secrets = [raw_key]
+            if raw_key and raw_key != "None":
+                secrets.append(
+                    base64.b64encode(raw_key.encode("utf-8")).decode("ascii")
+                )
+            pid = self.official_miner.start(
+                executable, APP_DIR, secrets
+            )
+        except Exception as exc:
+            logging.exception("Could not configure or start Official AVR Miner")
+            self._append_log(f"Official AVR Miner was not started: {exc}", "bad")
+            messagebox.showerror("Cannot start AVR Miner", str(exc), parent=self)
+            return
+        self._append_log(f"Settings written to {settings_path}", "good")
+        if backup_path is not None:
+            self._append_log(f"Previous settings backed up to {backup_path}", "warn")
+        self._append_log(
+            f"Started Official AVR Miner 4.3 (PID {pid}). Process startup does not "
+            "confirm a pool connection or accepted share.",
+            "warn",
+        )
+        self.footer_state.configure(text="AVR PROCESS STARTED", fg=PALETTE["amber"])
 
     def _on_stop(self) -> None:
-        self.engine.stop_all()
-        self.footer_state.configure(text="STOPPING", fg=PALETTE["amber"])
+        if not self.official_miner.running:
+            self._append_log("Official AVR Miner is not running.", "info")
+            return
+        self.official_miner.stop()
+        self._append_log("Stop requested for the Official AVR Miner child process.", "warn")
+        self.footer_state.configure(text="STOPPING AVR MINER", fg=PALETTE["amber"])
+
+    def _handle_official_prompt(self, payload: tuple[str, str]) -> None:
+        prompt_kind, prompt_text = payload
+        if prompt_kind == "update":
+            self._append_log(
+                "Declining the external miner self-update to preserve AVR Miner 4.3.",
+                "warn",
+            )
+            answer = "n"
+        elif prompt_kind == "retry":
+            answer = (
+                "y"
+                if messagebox.askyesno(
+                    "AVR Miner key check",
+                    prompt_text or "Retry entering the mining key?",
+                    parent=self,
+                )
+                else "n"
+            )
+        elif prompt_kind == "mining_key":
+            value = simpledialog.askstring(
+                "AVR Miner mining key",
+                "Enter the original mining key (not Base64):",
+                show="*",
+                parent=self,
+            )
+            if value is None:
+                self._append_log("Mining-key prompt cancelled; stopping AVR Miner.", "warn")
+                self.official_miner.stop()
+                return
+            try:
+                cfg = self._read_settings(validate=False)
+                cfg["mining_key"] = value.strip()
+                self.official_miner.register_secret(cfg["mining_key"])
+                save_config(cfg)
+                self.cfg.update(cfg)
+                self.setting_vars["mining_key"].set(cfg["mining_key"])
+                self.official_miner.send_input(cfg["mining_key"])
+            except Exception as exc:
+                logging.exception("Could not save or submit the prompted mining key")
+                self._append_log(f"Mining key was not submitted: {exc}", "bad")
+                messagebox.showerror("Mining key", str(exc), parent=self)
+                self.official_miner.stop()
+            return
+        else:
+            self._append_log(f"Unhandled AVR Miner prompt: {prompt_text}", "warn")
+            return
+        try:
+            self.official_miner.send_input(answer)
+        except Exception as exc:
+            logging.exception("Could not answer Official AVR Miner prompt")
+            self._append_log(f"Could not answer AVR Miner prompt: {exc}", "bad")
+
+    def _handle_official_exit(self, return_code: int) -> None:
+        for device in self.engine.device_list():
+            with device.lock:
+                device.status = "STOPPED"
+                device.phase = f"Official AVR Miner exited ({return_code})"
+                device.hashrate = 0.0
+        self._append_log(
+            f"Official AVR Miner exited with code {return_code}; the exit code alone "
+            "does not confirm accepted pool shares.",
+            "warn" if return_code else "info",
+        )
 
     def _start_discovery(self) -> None:
         if self._closing or self._discovery_busy:
+            return
+        if self.official_miner.running:
+            self._append_log(
+                "Stop Official AVR Miner before refreshing ports; it may own the COM ports.",
+                "warn",
+            )
             return
         self._discovery_busy = True
         self._scan_cancel = threading.Event()
@@ -2156,7 +2635,11 @@ class MinerGUI(tk.Tk):
             text=f"Validation complete • {added} new AVR • {count} retained"
         )
         if added:
-            self._append_log(f"Validation retained {added} new physical AVR miner(s).", "good")
+            self._append_log(
+                f"Validation found {added} new COM device(s) that passed the AVR "
+                "firmware hash test.",
+                "good",
+            )
         else:
             self._append_log("Validation complete; no new COM port passed the DUCO-S1 hash test.", "info")
 
@@ -2427,10 +2910,11 @@ class MinerGUI(tk.Tk):
     def _watchdog_tick(self) -> None:
         if self._closing:
             return
-        try:
-            self.engine.watchdog()
-        except Exception:
-            logging.exception("Watchdog check failed")
+        if self.engine.running:
+            try:
+                self.engine.watchdog()
+            except Exception:
+                logging.exception("Watchdog check failed")
         self.after(2000, self._watchdog_tick)
 
     def _ui_tick(self) -> None:
@@ -2448,6 +2932,12 @@ class MinerGUI(tk.Tk):
             if kind == "log":
                 message, level = payload
                 self._append_log(message, level)
+            elif kind == "avr_output":
+                self._append_log(f"[AVR Miner] {payload}", "info")
+            elif kind == "avr_prompt":
+                self._handle_official_prompt(payload)
+            elif kind == "avr_exit":
+                self._handle_official_exit(payload)
             elif kind == "scan_complete":
                 devices, error = payload
                 self._finish_discovery(devices, error)
@@ -2469,6 +2959,7 @@ class MinerGUI(tk.Tk):
 
         devices = self.engine.device_list()
         snapshots = [device.snapshot() for device in devices]
+        external_running = self.official_miner.running
         if hasattr(self, "worker_table") and self.worker_table.winfo_exists():
             existing_rows = set(self.worker_table.get_children())
             wanted_rows = {item["port"].casefold() for item in snapshots}
@@ -2487,22 +2978,37 @@ class MinerGUI(tk.Tk):
                     duco_id = duco_id[6:]
                 phase = str(item["phase"]).split(" · ", 1)[0][:24]
                 status = str(item["status"])
-                row_tag = (
-                    "active"
-                    if status == "RUNNING"
-                    else "disconnected"
-                    if status == "DISCONNECTED"
-                    else "reconnecting"
-                    if status in ("RECONNECTING", "CONNECTING", "POOL ERROR")
-                    else "idle"
-                )
+                miner_label = f"{APP_NAME} {APP_VERSION}"
+                accepted = item["accepted"] if self.engine.running else "—"
+                rejected = item["rejected"] if self.engine.running else "—"
+                hashrate = format_rate(item["hashrate"]) if self.engine.running else "—"
+                if external_running:
+                    phase = "See Official AVR Miner output"
+                    status = "AVR PROCESS"
+                    miner_label = f"Official AVR Miner {OFFICIAL_AVR_VERSION}"
+                    accepted = "—"
+                    rejected = "—"
+                    hashrate = "See output"
+                    ping = "—"
+                    diff = "—"
+                    row_tag = "reconnecting"
+                else:
+                    row_tag = (
+                        "active"
+                        if status == "RUNNING"
+                        else "disconnected"
+                        if status == "DISCONNECTED"
+                        else "reconnecting"
+                        if status in ("RECONNECTING", "CONNECTING", "POOL ERROR")
+                        else "idle"
+                    )
                 row_values = (
                     index,
-                    f"{APP_NAME} {APP_VERSION}",
+                    miner_label,
                     item["port"],
-                    item["accepted"],
-                    item["rejected"],
-                    format_rate(item["hashrate"]),
+                    accepted,
+                    rejected,
+                    hashrate,
                     diff,
                     ping,
                     item["node"],
@@ -2523,23 +3029,40 @@ class MinerGUI(tk.Tk):
         for device in devices:
             card = self._cards.get(device.port.casefold())
             if card and card.winfo_exists():
-                card.refresh()
+                card.refresh(
+                    delegated=external_running,
+                    metrics_available=self.engine.running,
+                )
         total_rate = sum(item["hashrate"] for item in snapshots)
         accepted = sum(item["accepted"] for item in snapshots)
         rejected = sum(item["rejected"] for item in snapshots)
         online = sum(1 for item in snapshots if item["status"] == "RUNNING")
-        self.stat_devices.configure(text=f"{online} / {len(snapshots)}")
-        self.stat_rate.configure(text=format_rate(total_rate))
-        self.stat_shares.configure(text=f"{accepted} / {rejected}")
+        if external_running:
+            self.stat_devices.configure(text=f"{len(snapshots)} configured")
+            self.stat_rate.configure(text="See AVR output")
+            self.stat_shares.configure(text="See AVR output")
+        elif self.engine.running:
+            self.stat_devices.configure(text=f"{online} / {len(snapshots)}")
+            self.stat_rate.configure(text=format_rate(total_rate))
+            self.stat_shares.configure(text=f"{accepted} / {rejected}")
+        else:
+            self.stat_devices.configure(text=f"{len(snapshots)} configured")
+            self.stat_rate.configure(text="—")
+            self.stat_shares.configure(text="—")
         uptime = "00:00:00"
-        if self.engine.start_time is not None:
-            elapsed = max(0, int(time.monotonic() - self.engine.start_time))
+        started_at = (
+            self.official_miner.started_at
+            if external_running
+            else self.engine.start_time
+        )
+        if started_at is not None:
+            elapsed = max(0, int(time.monotonic() - started_at))
             hours, rem = divmod(elapsed, 3600)
             minutes, seconds = divmod(rem, 60)
             uptime = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
         self.stat_uptime.configure(text=uptime)
         now = time.monotonic()
-        if now - self._last_history_at >= 2.0:
+        if self.engine.running and now - self._last_history_at >= 2.0:
             self._history.append(total_rate)
             self._history = self._history[-180:]
             self._last_history_at = now
@@ -2549,7 +3072,12 @@ class MinerGUI(tk.Tk):
                 self._account_telemetry,
                 list(self._wallet_samples),
             )
-        if self.engine.running:
+        if external_running:
+            self.footer_state.configure(
+                text="AVR MINER PROCESS RUNNING",
+                fg=PALETTE["amber"],
+            )
+        elif self.engine.running:
             self.footer_state.configure(text=f"MINING • {online} ONLINE", fg=PALETTE["green"])
         elif not self._closing:
             self.footer_state.configure(text="READY", fg=PALETTE["green"])
@@ -2566,11 +3094,13 @@ class MinerGUI(tk.Tk):
         self.btn_refresh.configure(state="disabled")
         self.btn_pool.configure(state="disabled")
         self._scan_cancel.set()
+        self.official_miner.stop()
         self.engine.request_close()
         self.after(100, self._finish_close_when_idle)
 
     def _finish_close_when_idle(self) -> None:
         active = self.engine.live_threads()
+        active.extend(self.official_miner.live_threads())
         if self._scan_thread and self._scan_thread.is_alive():
             active.append(self._scan_thread)
         self._aux_threads = {thread for thread in self._aux_threads if thread.is_alive()}

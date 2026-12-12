@@ -1,158 +1,227 @@
-<img width="1280" height="721" alt="image" src="https://github.com/user-attachments/assets/51a4a69c-b885-4a88-ae7d-65472916c742" />
+# Snelli-1 Graphical AVR Miner
 
-# Snelli-Graphical-AVR-Miner
-Single-file Windows GUI miner for physical Duino-Coin AVR boards, with automatic device detection and live mining telemetry.
+Windows GUI wrapper for the **Official Duino-Coin AVR Miner 4.3**. The GUI
+enumerates candidate USB-serial ports and tests for an AVR firmware response,
+writes the official miner's `Settings.cfg`, starts the miner, and displays its
+console output.
 
-# Snelli-1 Miner 4.5
+The GUI is community-made and is not an official or verified Duino-Coin
+program. It delegates mining to the separately supplied Official AVR Miner;
+obtain that executable from an official Duino-Coin release.
 
-A single-file Windows GUI miner for **physical Duino-Coin AVR boards**. The Python application manages real serial-connected Arduino hardware; the AVR board's installed firmware performs the mining work.
+> [!CAUTION]
+> ## WINDOWS ONLY
+> This GUI and its AVR Miner integration are intended for Windows 10/11.
+> It requires the official `AVR_Miner.exe` beside the selected Python script.
+> The AVR board must already have compatible Duino-Coin firmware flashed.
 
-> This is a community project, not an official Duino-Coin release. It does not create virtual workers or emulate AVR hardware.
-
-## At a glance
-
-- Python 3.11 or newer; Windows 10/11.
-- One runtime file: `snelli_1_miner_v4_5.py`.
-- Requires `pyserial` and genuine Duino-Coin-compatible AVR firmware already installed on each board.
-- Board targets: Arduino UNO, Arduino Nano, common Nano clones, and LGT8F328P-based Nano clones.
-- Uses Duino-Coin's DUCO-S1 AVR pool protocol and firmware-calibrated starting difficulty.
-- No external `engine.py`, helper process, simulator, virtual serial pipe, software firmware, or dummy worker mode.
-
-## How the project changed from virtual-only to physical AVR
-
-The supplied V4.4 files show why a clean rewrite was needed:
-
-1. `avr_miner_engine.py` described itself as an AVR emulator/host engine. It implemented `VirtualSerialPipe`, an emulated Arduino firmware loop, synthetic hashrate, and configurable virtual worker creation.
-2. `snelli_1_miner_v4_4.py` was an emulator GUI. It tried to import that external engine, then defined another virtual serial/worker engine as a fallback if the module was missing. It also exposed emulator mode and add/remove virtual-worker controls.
-3. The V4.5 rewrite kept the monitoring-first GUI direction, but replaced the backend with a physical-device engine. A worker now exists only after an Arduino USB serial candidate answers the official AVR hash test. Every mining job is sent over that worker's real COM port to its verified firmware.
-4. The old simulator-specific difficulty ladder (including labels such as `AVR_LOW` and `AVR_MID`) was removed. V4.5 measures the connected firmware and sends the official AVR starting class with each pool job request.
-
-The V4.4 source included a comment describing its account dashboard as “Siunus-style.” The V4.5 account cards and mined-balance graph continue that monitoring goal, while using the Duino-Coin REST API directly; the Siunus website or code is not bundled as a runtime dependency.
-
-| V4.4 virtual design | V4.5 physical design |
-| --- | --- |
-| Configured worker count (for example, 12) | One worker per verified physical COM port |
-| In-memory `VirtualSerialPipe` | pySerial connection to an Arduino USB serial port |
-| Python-emulated `.ino` loop | Firmware already installed on the board |
-| Synthetic board rate and simulated shares | Measured AVR test rate and returned AVR results |
-| Embedded simulator fallback | One self-contained Python application |
-| Virtual worker add/remove controls | Auto Config / Refresh Devices discovery |
-
-The legacy `Frissit_LGT8F328P_portok.bat` file is not invoked by V4.5. This application does not install drivers, select/upload firmware, or modify a board's bootloader.
-
-## What happens when it runs
-
-### 1. Startup Auto Config
-
-Before showing the GUI, the program enumerates COM ports and logs their descriptions and USB identifiers. Bluetooth serial ports are skipped. Ports that do not look like Arduino/known USB-serial candidates are not opened. Already managed ports are skipped during a refresh.
-
-Candidate matching uses USB description text and a short list of common Arduino, CH340/CH341, CH9102, FTDI, and CP210x identifiers. A matching USB bridge is only a candidate; it is not proof that an Arduino is attached.
-
-The program opens each new candidate at the configured baud rate, waits for the board to boot, and sends the Duino-Coin AVR hash-test vector: previous hash `ba29a15896fd2d792d5c4b60668bf2b9feebc51d`, expected hash `d0beba883d7e8cd119ea2b0e09b78f60f29e0968`, and test difficulty `10`. It accepts a device only when the response contains the expected nonce (`50`) and a valid `DUCOID` identity. Unverified candidates are closed and are not added to the worker list.
-
-**USB reset note:** Opening an Arduino serial port can toggle DTR and reset the board. Startup discovery and refreshing can therefore restart a candidate board. Non-candidate and Bluetooth ports are left unopened; a candidate USB bridge may receive the test request even if the device attached to it is not AVR firmware.
-
-### 2. AVR calibration and dynamic starting difficulty
-
-V4.5 uses the AVR test result to calculate test H/s, with the same five-decimal timing rounding used by the official AVR miner. It then chooses the pool request's starting class from the official thresholds:
-
-| Measured test hashrate | Starting class |
-| ---: | --- |
-| `> 1000 H/s` | `DUE` |
-| `> 550 H/s` to `1000 H/s` | `ARM` |
-| `> 380 H/s` to `550 H/s` | `MEGA` |
-| `<= 380 H/s` | `AVR` |
-
-The class is the starting hint sent to the pool; it is **not** the per-job difficulty. The pool returns the actual job difficulty (for example, `10`, `67`, or `73`), and V4.5 shows that value separately in the card, table, telemetry, and live log. The application does not invent a difficulty from a fake hashrate.
-
-### 3. Physical mining and pool feedback
-
-For each verified board, a worker thread:
-
-1. Opens and re-verifies the physical AVR firmware.
-2. Connects to the configured pool or the pool returned by Duino-Coin's pool picker.
-3. Requests work using `JOB,<username>,<starting-class>,<mining-key>`.
-4. Sends the returned previous hash, target hash, and pool difficulty to the AVR firmware over serial.
-5. Reads the binary nonce/time/DUCOID response from the board and submits that share to the pool.
-6. Updates the real device's hashrate, accepted/rejected counts, ping, difficulty, node, status, and activity phase.
-
-The GUI includes Start, Stop, Auto Config, Refresh Devices, Telemetry, Save Settings, and Pool Status controls. The worker cards and terminal-style table represent verified physical devices only. The table shows miner/version, COM, accepted, rejected, hashrate, pool diff, ping, pool node, board, algorithm, status, phase, and DUCOID.
-
-Account telemetry displays balance, account miners/hashrate/acceptance, DUCO price, and an estimated 24-hour balance increase. The estimate is calculated from balance samples observed by this application and becomes available only after enough time has elapsed; it is an estimate, not a payout promise. Account telemetry refreshes about every 30 seconds.
-
-## Threading and recovery
-
-- Tk widgets are updated by the GUI event loop. Worker and account-monitor threads send updates through queues instead of directly changing widgets.
-- Each physical miner has its own state lock and serial/pool resources.
-- Serial and network operations use finite timeouts.
-- A disconnected board or lost pool connection enters a reconnect loop. Retry delay grows from 2 seconds up to 30 seconds and resets after a successful pool connection.
-- A watchdog requests a clean connection reset if a running worker has made no progress for 120 seconds.
-- On application close, workers are asked to stop and the GUI waits for owned threads to finish before destroying the window.
-
-These are defensive recovery measures; no miner software can promise zero crashes or uninterrupted network/hardware service.
-
-## Requirements and installation
-
-1. Install Python 3.11+ for Windows and make sure the `py` launcher is available.
-2. Connect an Arduino-compatible board with Duino-Coin AVR firmware already flashed. Install its USB-serial driver first if Windows does not create a COM port.
-3. Open a terminal in the project folder and install pySerial:
-
-   ```powershell
-   py -3.11 -m pip install pyserial
-   ```
-
-4. Run the GUI:
-
-   ```powershell
-   py -3.11 .\snelli_1_miner_v4_5.py
-   ```
-
-5. Startup Auto Config runs before the main window appears. Enter the Duino-Coin username and any required mining key in Settings, save the settings, then press Start.
-
-The GUI uses Python's standard-library Tkinter/ttk toolkit; no separate GUI package is required with a normal Windows Python installation.
-
-## Settings and logs
-
-Settings and logs are stored under the current Windows user's local application-data directory:
+## How it works
 
 ```text
-%LOCALAPPDATA%\Snelli-1 Miner\settings.json
+Graphical Miner
+  ├─ scans candidate COM ports and checks the AVR firmware hash-test response
+  ├─ writes Duino-Coin AVR Miner 4.3\Settings.cfg
+  └─ starts AVR_Miner.exe and displays its output
+          ├─ opens the configured AVR COM ports
+          └─ handles pool connections, jobs, shares, and mining protocol
+```
+
+The Official AVR Miner child process owns the mining COM ports. The GUI does
+not mine in parallel. Do not start a second AVR Miner or use a serial monitor
+on those ports while it is running. Stop the child before refreshing the
+device list.
+
+The GUI's startup scan sends the standard AVR hash-test request to candidate
+ports and closes them afterward. Passing this check does **not** prove that a
+port is connected to physical AVR hardware: a serial emulator could imitate
+the USB identifiers and protocol response. The scan is not a hardware
+attestation or a pool-mining test. Use only the hardware you actually have and
+do not report it as a different device class. Likewise, seeing **AVR PROCESS
+RUNNING** or a miner startup message does not prove a pool connection or
+accepted share. Check the captured Official AVR Miner output for actual
+accepted/rejected shares, and treat account-monitor confirmation as a separate
+check.
+
+## Requirements
+
+- Windows 10 or 11.
+- Python 3.11 or newer with the `py` launcher.
+- `pyserial`:
+
+  ```powershell
+  py -3.11 -m pip install pyserial
+  ```
+
+- The genuine Official Duino-Coin AVR Miner 4.3 executable, named exactly
+  `AVR_Miner.exe`, placed in the same folder as the Python script.
+- Physical Arduino AVR boards with compatible Duino-Coin firmware and the
+  required USB-serial drivers.
+- A Duino-Coin username and, if the account requires one, the original mining
+  key.
+
+This project does not flash firmware or install USB drivers.
+
+## Run
+
+From the project folder, run one GUI version:
+
+```powershell
+py -3.11 .\snelli_1_miner_v4_5.py
+```
+
+The second script, `snelli_1_miner_v4_8_redundant .py`, is a separate 4.8
+variant. Its filename contains a space before `.py`; preserve it when invoking
+the file. Do not run both GUI versions at the same time because they share
+settings and can contend for the same devices.
+
+1. Connect the AVR boards and wait for startup Auto Config to finish.
+2. Enter the username and the **raw, original mining key** in Settings.
+3. Optionally save settings. The GUI stores its own settings at
+   `%LOCALAPPDATA%\Snelli-1 Miner\settings.json`.
+4. Click **START AVR MINER**. The GUI writes the official settings file and
+   launches the adjacent `AVR_Miner.exe`.
+5. Read the captured output in the GUI log. Use **STOP AVR MINER** to stop only
+   the child process launched by this GUI.
+
+If `AVR_Miner.exe` is missing, the GUI reports the exact expected path. The
+GUI does not search for or kill unrelated miner processes.
+
+## Mining-key and `Settings.cfg` format
+
+The two applications use different key formats:
+
+- The GUI's `settings.json` stores the original raw key and sends it to the
+  Official AVR Miner configuration writer.
+- The generated Official AVR Miner `Settings.cfg` stores the UTF-8 bytes of
+  that raw key as standard Base64, as expected by AVR Miner 4.3. AVR Miner
+  decodes it before contacting the pool.
+- Base64 is reversible encoding, **not encryption**. Protect
+  `settings.json`, `Settings.cfg`, and their backups.
+
+On **START AVR MINER**, the GUI writes:
+
+```text
+<GUI folder>\Duino-Coin AVR Miner 4.3\Settings.cfg
+```
+
+The child process is launched with the GUI folder as its working directory so
+Official AVR Miner 4.3 reads that same file. The generated file is UTF-8
+without a BOM, uses **CRLF (`\r\n`) on every line**, and ends with CRLF. Its
+section and fields match AVR Miner 4.3:
+
+```ini
+[AVR Miner]
+username = your_username
+avrport = COMx,COMy
+donate = 0
+language = english
+identifier = None,None
+debug = n
+soc_timeout = 10
+avr_timeout = 10
+discord_presence = n
+periodic_report = 300
+mining_key = BASE64_OF_RAW_KEY
+```
+
+COM ports are discovered dynamically; `COMx` and `COMy` above are examples.
+The `identifier` value is repeated once per configured port. By default the
+GUI's rig name is `None`, which writes `None` for each port. Keep that default
+when you want the same baseline as an accepted `identifier = None` config.
+If you choose a custom rig name, do not include commas or line breaks.
+
+Before replacing a different existing `Settings.cfg`, the GUI makes a
+timestamped backup beside it and prints the backup path in the live log. If
+the generated config causes problems, stop the child, restore the exact
+printed backup, and restart the GUI. A matching existing config is left
+untouched.
+
+The key in `settings.json` is plaintext. The key in `Settings.cfg` and its
+timestamped backups is Base64, which is also plaintext in practical terms.
+Keep the project folder private and do not share either file or logs containing
+account details.
+
+## Settings and pool behavior
+
+The GUI writes the official fields `username`, `avrport`, `donate`, `language`,
+`identifier`, `debug`, `soc_timeout`, `avr_timeout`, `discord_presence`,
+`periodic_report`, and `mining_key`. The pool host and port controls, if set in
+the GUI, are used only by its **POOL STATUS** preflight; Official AVR Miner
+uses its own pool selection.
+
+The GUI's rotating log is stored at:
+
+```text
 %LOCALAPPDATA%\Snelli-1 Miner\miner.log
 ```
 
-The JSON settings include the configured mining key in readable text. Protect the Windows account and do not publish or attach this file to bug reports. The rotating log is intended for troubleshooting; review it for usernames, COM-port details, or other information before sharing it.
+The wrapper captures the child's stdout and stderr, redacts the configured raw
+and Base64 key values, and displays the output in the live log. If the official
+miner requests a key interactively, the GUI prompts for the raw key and sends
+it to the child; the child stores it as Base64 in `Settings.cfg`.
 
-Board selection in a device card is a label/override for display and saved configuration. It does not upload or change firmware.
+## Troubleshooting
 
-## Known limits
+<details>
+<summary><strong>AVR_Miner.exe was not found</strong></summary>
 
-- USB metadata is not a definitive board-identification protocol. Some clones appear as a generic Nano/unknown clone, and unusual USB bridge IDs may need to be added to the candidate list in the source.
-- A candidate port must answer the supported Duino-Coin AVR test protocol. This is not a generic Arduino serial monitor.
-- Only one program can own a COM port at a time. Close Arduino IDE Serial Monitor or any other program using the same port before mining.
-- A board must already have working AVR miner firmware. This Python application does not flash it.
-- The legacy LGT8F328P batch script is outside the V4.5 runtime and was not available in the reviewed project folder. Its behavior is not relied on or described here.
-- The listed board families are supported targets, but USB bridge and firmware combinations still need real-device validation. No board matrix was hardware-tested as part of this README preparation.
+Place the Official AVR Miner 4.3 executable beside the Python script and name
+it `AVR_Miner.exe`. The GUI does not guess among other executable names or
+versions.
+
+</details>
+
+<details>
+<summary><strong>The mining key is rejected</strong></summary>
+
+Enter the original raw key in the GUI, not the Base64 text copied from another
+AVR Miner `Settings.cfg`. The GUI performs the Base64 conversion when writing
+its own config. If you manually edit `Settings.cfg`, preserve the whole-file
+UTF-8/no-BOM and uniform-CRLF format.
+
+</details>
+
+<details>
+<summary><strong>A COM port is busy or AVR Miner cannot open it</strong></summary>
+
+Stop other AVR Miner instances and close Arduino IDE Serial Monitor or any
+other program using the port. The GUI's scan releases the ports before
+launching the child. Do not refresh the device list while the child is running;
+stop it first.
+
+</details>
+
+<details>
+<summary><strong>The GUI says the AVR process is running but shares are not accepted</strong></summary>
+
+Process startup only means Windows launched the executable. Read the captured
+AVR Miner output for key errors, COM errors, pool connection, and accepted or
+rejected shares. The GUI's hash-test scan and pool-status preflight are not
+proof that a share reached the pool.
+
+</details>
 
 ## Project files
 
-```text
-snelli_1_miner_v4_5.py   # Complete GUI, device discovery, AVR/pool engine, telemetry
-README.md                # This document
-```
+- `snelli_1_miner_v4_5.py` — version 4.5 GUI wrapper.
+- `snelli_1_miner_v4_8_redundant .py` — separate version 4.8 variant.
+- `AVR_Miner.exe` — supplied separately by the user; must be Official AVR
+  Miner 4.3 and placed beside the selected GUI script.
 
-There is no `avr_miner_engine.py` dependency and no second backend process.
+This community project is not an official Duino-Coin release. See `LICENSE`
+for this project's license. Duino-Coin and its miner have their own licensing
+and attribution terms; review the upstream license before redistribution.
 
-## Sources and acknowledgements
+## Earnings and account disclaimer
 
-- [Duino-Coin official AVR miner source](https://github.com/duino-coin/duino-coin/blob/master/AVR_Miner.py) — reference for AVR serial test behavior, binary result format, pool job request, and the `AVR` / `MEGA` / `ARM` / `DUE` startup-tier thresholds.
-- [Duino-Coin Arduino firmware source](https://github.com/duino-coin/duino-coin/tree/master/Arduino_Code) — firmware target expected on the physical board.
-- [Duino-Coin REST API source and endpoint documentation](https://github.com/duino-coin/duco-rest-api) — user/miner telemetry and `/statistics` endpoint reference.
-- [Duino-Coin pool picker](https://server.duinocoin.com/getPool) — automatic pool host/port/node selection endpoint used by the application.
-- [Siunus DUCO Monitor](https://github.com/siunus/duco-monitor) ([live dashboard](https://siunus.github.io/duco-monitor/v2023/)) — dashboard reference noted in the supplied V4.4 GUI; it is not bundled or loaded by V4.5.
-- [pySerial documentation](https://pyserial.readthedocs.io/en/latest/) and [port-enumeration tools](https://pyserial.readthedocs.io/en/latest/tools.html) — serial connection and COM-port discovery library.
-- [Python 3.11 Tkinter documentation](https://docs.python.org/3.11/library/tkinter.html), [threading documentation](https://docs.python.org/3.11/library/threading.html), and [urllib.request documentation](https://docs.python.org/3.11/library/urllib.request.html) — standard-library GUI, worker threads, and HTTP requests.
-- Migration inputs supplied for V4.4: `avr_miner_engine.py` and `snelli_1_miner_v4_4.py`. They are historical inputs, not V4.5 runtime dependencies.
+This community wrapper is provided without a guarantee of earnings, accepted
+shares, or account and reward outcomes. Use it at your own risk. To the fullest
+extent permitted by law, the authors and contributors are not liable for lost
+earnings, account or balance changes, penalties, or other damages arising from
+its use; this does not limit rights that cannot legally be excluded.
 
-Duino-Coin's repository states that most of its project is distributed under the [MIT License](https://github.com/duino-coin/duino-coin/blob/master/LICENSE), with possible file-specific exceptions. pySerial has its own license; see its [project documentation](https://pyserial.readthedocs.io/en/latest/).
-
-**This project folder does not currently declare its own license.** Choose and add a repository-level `LICENSE` before publishing or redistributing the application; upstream licenses do not automatically select a license for Snelli-1 Miner.
+Kolka adjustments and account decisions are made by Duino-Coin, not this
+project. If you believe an adjustment is incorrect or unclear, contact the
+Duino-Coin team with relevant timestamps and miner logs. Never include your
+mining key or password. This project cannot inspect, explain, or reverse
+pool-side decisions.
